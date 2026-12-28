@@ -4,4 +4,5 @@ numpy>=1.26
 xarray>=2024.10
 Pillow>=10.4
 netCDF4>=1.7
+scipy>=1.14
 gunicorn>=22
