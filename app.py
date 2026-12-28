@@ -4,15 +4,14 @@ from pathlib import Path
 
 import numpy as np
 import xarray as xr
-from PIL import Image
-Image.MAX_IMAGE_PIXELS = None
+from PIL import Image, ImageFile
 
-import plotly.graph_objects as go
 from dash import Dash, dcc, html, Input, Output, Patch
+import plotly.graph_objects as go
 
 
 # ============================================================
-# EARTHAI 3D — MEMORY-OPTIMIZED PYTHON DASH APPLICATION
+# EARTHAI 3D — GLOBAL WEATHER VISUALIZATION
 # ============================================================
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -21,29 +20,26 @@ ASSET_DIR = BASE_DIR / "assets"
 TEXTURE_FILE = Path(
     os.environ.get(
         "EARTH_TEXTURE_FILE",
-        str(ASSET_DIR / "earth_texture_21600.jpg")
+        ASSET_DIR / "earth_texture_21600.jpg"
     )
 )
 
 WEATHER_FILE = Path(
     os.environ.get(
         "ERA5_FILE",
-        str(ASSET_DIR / "era5_global_temperature.nc")
+        ASSET_DIR / "era5_global_temperature.nc"
     )
 )
 
+
 # ============================================================
-# EARTHAI CONFIGURATION
+# GLOBE SETTINGS
 # ============================================================
 
 EARTH_RADIUS = 1.0
 
 LAT_POINTS = 241
 LON_POINTS = 480
-
-# Reduce texture decoding memory while retaining good visual quality.
-TEXTURE_WIDTH = 1440
-TEXTURE_HEIGHT = 720
 
 WEATHER_BLEND = 0.48
 
@@ -55,14 +51,22 @@ CAMERA_HEIGHT = 0.12
 
 AXIS_LIMIT = 1.05
 
+TEXTURE_WIDTH = 1440
+TEXTURE_HEIGHT = 720
+
 BACKGROUND = "#07111f"
 PANEL = "#10243a"
 TEXT = "#e7edf7"
 MUTED = "#8da9c4"
 
 
+# Trusted local NASA texture
+Image.MAX_IMAGE_PIXELS = None
+ImageFile.LOAD_TRUNCATED_IMAGES = False
+
+
 # ============================================================
-# LOAD NASA EARTH TEXTURE — MEMORY OPTIMIZED
+# LOAD NASA TEXTURE — MEMORY OPTIMIZED
 # ============================================================
 
 def load_texture():
@@ -76,22 +80,19 @@ def load_texture():
 
     with Image.open(TEXTURE_FILE) as source:
 
-        # Ask JPEG decoder to decode a smaller image first.
-        # This avoids creating a full-resolution RGB copy.
+        # Ask JPEG decoder to use a reduced-resolution draft.
         source.draft(
             "RGB",
             (TEXTURE_WIDTH, TEXTURE_HEIGHT)
         )
 
-        # Resize before RGB conversion.
-        source.thumbnail(
+        image = source.convert("RGB")
+
+        image.thumbnail(
             (TEXTURE_WIDTH, TEXTURE_HEIGHT),
             Image.Resampling.LANCZOS
         )
 
-        image = source.convert("RGB")
-
-        # Compact unsigned 8-bit RGB array.
         texture = np.asarray(
             image,
             dtype=np.uint8
@@ -106,7 +107,7 @@ def load_texture():
 
 
 # ============================================================
-# LOAD ERA5 WEATHER DATA
+# LOAD ERA5 TEMPERATURE
 # ============================================================
 
 def load_weather():
@@ -118,26 +119,22 @@ def load_weather():
 
     print("Loading ERA5 temperature data...")
 
-    with xr.open_dataset(
-        WEATHER_FILE,
-        cache=False
-    ) as ds:
+    with xr.open_dataset(WEATHER_FILE) as ds:
 
         if "t2m" not in ds:
             raise KeyError(
-                "The ERA5 NetCDF must contain variable 't2m'."
+                "ERA5 NetCDF must contain variable t2m."
             )
 
         field = ds["t2m"]
 
-        # Select latest available time.
         for time_name in ("valid_time", "time"):
 
             if time_name in field.dims:
 
-                field = field.isel({
-                    time_name: -1
-                })
+                field = field.isel(
+                    {time_name: -1}
+                )
 
         field = field.squeeze(drop=True)
 
@@ -146,14 +143,13 @@ def load_weather():
             or "longitude" not in field.coords
         ):
             raise ValueError(
-                "ERA5 data needs latitude and longitude coordinates."
+                "ERA5 requires latitude and longitude coordinates."
             )
 
-        # Normalize longitude to -180 to +180.
-        lon = field.longitude.values
+        longitude = field.longitude.values
 
         normalized_lon = (
-            (lon + 180.0) % 360.0
+            (longitude + 180.0) % 360.0
         ) - 180.0
 
         field = field.assign_coords(
@@ -166,7 +162,6 @@ def load_weather():
             .sortby("longitude")
         )
 
-        # Convert Kelvin to Celsius when necessary.
         mean_value = float(
             field.mean(skipna=True).values
         )
@@ -174,31 +169,24 @@ def load_weather():
         if mean_value > 100:
             field = field - 273.15
 
-        # Interpolation grid.
-        lat_grid = np.linspace(
+        globe_lat = np.linspace(
             -89.5,
             89.5,
-            LAT_POINTS,
-            dtype=np.float32
+            LAT_POINTS
         )
 
-        lon_grid = np.linspace(
+        globe_lon = np.linspace(
             -179.625,
             179.625,
-            LON_POINTS,
-            dtype=np.float32
+            LON_POINTS
         )
 
-        sampled = field.interp(
-            latitude=lat_grid,
-            longitude=lon_grid,
+        temperature = field.interp(
+            latitude=globe_lat,
+            longitude=globe_lon,
             method="linear"
-        ).values.astype(
-            np.float32,
-            copy=False
-        )
+        ).values.astype(np.float32)
 
-        # Available dataset time.
         valid_time = "ERA5 available time"
 
         for time_name in ("valid_time", "time"):
@@ -213,17 +201,17 @@ def load_weather():
 
                 break
 
-    if not np.isfinite(sampled).any():
+    if not np.isfinite(temperature).any():
         raise ValueError(
             "ERA5 temperature grid contains no valid values."
         )
 
     temp_min = float(
-        np.nanpercentile(sampled, 2)
+        np.nanpercentile(temperature, 2)
     )
 
     temp_max = float(
-        np.nanpercentile(sampled, 98)
+        np.nanpercentile(temperature, 98)
     )
 
     if temp_max <= temp_min:
@@ -235,9 +223,9 @@ def load_weather():
     )
 
     return (
-        lat_grid,
-        lon_grid,
-        sampled,
+        globe_lat,
+        globe_lon,
+        temperature,
         valid_time,
         temp_min,
         temp_max
@@ -245,7 +233,7 @@ def load_weather():
 
 
 # ============================================================
-# RGB COLOR CONVERSION
+# RGB TO HEX
 # ============================================================
 
 def rgb_hex(rgb):
@@ -253,18 +241,16 @@ def rgb_hex(rgb):
     rgb = rgb.reshape(-1, 3)
 
     return [
-        f"#{int(r):02x}{int(g):02x}{int(b):02x}"
+        f"#{r:02x}{g:02x}{b:02x}"
         for r, g, b in rgb
     ]
 
 
 # ============================================================
-# BUILD EARTHAI 3D GLOBE
+# BUILD 3D EARTH
 # ============================================================
 
 def build_figure():
-
-    print("Building EarthAI 3D globe...")
 
     texture = load_texture()
 
@@ -277,23 +263,28 @@ def build_figure():
         temp_max
     ) = load_weather()
 
+    print("Building EarthAI 3D globe...")
+
     # --------------------------------------------------------
     # EARTH GEOMETRY
     # --------------------------------------------------------
 
+    # IMPORTANT:
+    # Add one extra longitude column at +180 degrees.
+    # This duplicates the -180 degree boundary and closes
+    # the mesh around the entire globe.
+
     earth_lat = np.linspace(
         -89.5,
         89.5,
-        LAT_POINTS,
-        dtype=np.float32
+        LAT_POINTS
     )
 
     earth_lon = np.linspace(
         -180.0,
         180.0,
-        LON_POINTS,
-        endpoint=False,
-        dtype=np.float32
+        LON_POINTS + 1,
+        endpoint=True
     )
 
     lon2d, lat2d = np.meshgrid(
@@ -304,60 +295,54 @@ def build_figure():
     lat_rad = np.radians(lat2d)
     lon_rad = np.radians(lon2d)
 
-    cos_lat = np.cos(lat_rad)
-
     x = (
         EARTH_RADIUS
-        * cos_lat
+        * np.cos(lat_rad)
         * np.cos(lon_rad)
-    ).astype(np.float32)
+    )
 
     y = (
         EARTH_RADIUS
-        * cos_lat
+        * np.cos(lat_rad)
         * np.sin(lon_rad)
-    ).astype(np.float32)
+    )
 
     z = (
         EARTH_RADIUS
         * np.sin(lat_rad)
-    ).astype(np.float32)
-
-    # --------------------------------------------------------
-    # MAP NASA TEXTURE TO EARTH VERTICES
-    # --------------------------------------------------------
-
-    texture_height, texture_width, _ = texture.shape
-
-    px = np.clip(
-        (
-            (lon2d + 180.0)
-            / 360.0
-            * (texture_width - 1)
-        ).astype(np.int32),
-        0,
-        texture_width - 1
     )
 
-    py = np.clip(
-        (
-            (90.0 - lat2d)
-            / 180.0
-            * (texture_height - 1)
-        ).astype(np.int32),
-        0,
-        texture_height - 1
-    )
+    # --------------------------------------------------------
+    # MAP NASA IMAGE TO EARTH
+    # --------------------------------------------------------
 
-    vertex_colors = rgb_hex(
+    h, w, _ = texture.shape
+
+    px = (
+        (lon2d + 180.0)
+        / 360.0
+        * (w - 1)
+    ).astype(np.int32)
+
+    py = (
+        (90.0 - lat2d)
+        / 180.0
+        * (h - 1)
+    ).astype(np.int32)
+
+    px = np.clip(px, 0, w - 1)
+    py = np.clip(py, 0, h - 1)
+
+    # Force the final longitude column to match
+    # the first column exactly at the wrap boundary.
+    px[:, -1] = px[:, 0]
+
+    colors = rgb_hex(
         texture[py, px]
     )
 
-    # Release texture arrays once vertex colors are prepared.
-    del texture, px, py
-
     # --------------------------------------------------------
-    # EARTH TRIANGLE MESH
+    # CREATE CLOSED TRIANGULATED MESH
     # --------------------------------------------------------
 
     rows, cols = x.shape
@@ -372,22 +357,20 @@ def build_figure():
     c = idx[1:, :-1].ravel()
     d = idx[1:, 1:].ravel()
 
-    triangle_i = np.concatenate((a, b))
-    triangle_j = np.concatenate((b, d))
-    triangle_k = np.concatenate((c, c))
-
-    del idx, a, b, c, d
+    i = np.concatenate((a, b))
+    j = np.concatenate((b, d))
+    k = np.concatenate((c, c))
 
     earth = go.Mesh3d(
         x=x.ravel(),
         y=y.ravel(),
         z=z.ravel(),
 
-        i=triangle_i,
-        j=triangle_j,
-        k=triangle_k,
+        i=i,
+        j=j,
+        k=k,
 
-        vertexcolor=vertex_colors,
+        vertexcolor=colors,
 
         flatshading=False,
 
@@ -401,16 +384,6 @@ def build_figure():
             specular=0.12,
             roughness=0.85
         )
-    )
-
-    del (
-        x,
-        y,
-        z,
-        vertex_colors,
-        triangle_i,
-        triangle_j,
-        triangle_k
     )
 
     # --------------------------------------------------------
@@ -427,31 +400,22 @@ def build_figure():
     tlat = np.radians(temp_lat2d)
     tlon = np.radians(temp_lon2d)
 
-    cos_tlat = np.cos(tlat)
-
     tx = (
-        tr * cos_tlat * np.cos(tlon)
-    ).astype(np.float32)
-
-    ty = (
-        tr * cos_tlat * np.sin(tlon)
-    ).astype(np.float32)
-
-    tz = (
-        tr * np.sin(tlat)
-    ).astype(np.float32)
-
-    # --------------------------------------------------------
-    # TEMPERATURE SURFACE
-    # --------------------------------------------------------
-
-    customdata = np.empty(
-        (LAT_POINTS, LON_POINTS, 2),
-        dtype=np.float32
+        tr
+        * np.cos(tlat)
+        * np.cos(tlon)
     )
 
-    customdata[:, :, 0] = temp_lat2d
-    customdata[:, :, 1] = temp_lon2d
+    ty = (
+        tr
+        * np.cos(tlat)
+        * np.sin(tlon)
+    )
+
+    tz = (
+        tr
+        * np.sin(tlat)
+    )
 
     temp_surface = go.Surface(
 
@@ -481,7 +445,9 @@ def build_figure():
             outlinewidth=0
         ),
 
-        customdata=customdata,
+        customdata=np.dstack(
+            (temp_lat2d, temp_lon2d)
+        ),
 
         hovertemplate=(
             "Latitude: %{customdata[0]:.2f}°<br>"
@@ -494,24 +460,7 @@ def build_figure():
     )
 
     # --------------------------------------------------------
-    # RELEASE TEMPORARY ARRAYS
-    # --------------------------------------------------------
-
-    del (
-        tx,
-        ty,
-        tz,
-        temp_lon2d,
-        temp_lat2d,
-        tlat,
-        tlon,
-        cos_tlat,
-        customdata,
-        temperature
-    )
-
-    # --------------------------------------------------------
-    # FINAL FIGURE
+    # FIGURE
     # --------------------------------------------------------
 
     fig = go.Figure(
@@ -572,7 +521,6 @@ def build_figure():
             ),
 
             camera=dict(
-
                 eye=dict(
                     x=0,
                     y=-CAMERA_DISTANCE,
@@ -636,6 +584,7 @@ app.layout = html.Div(
         "minHeight": "100vh",
 
         "margin": "0",
+
         "padding": "0",
 
         "color": TEXT,
@@ -643,13 +592,12 @@ app.layout = html.Div(
         "fontFamily": "Arial, sans-serif",
 
         "overflow": "hidden"
+
     },
 
     children=[
 
-        # ----------------------------------------------------
         # HEADER
-        # ----------------------------------------------------
 
         html.Div(
 
@@ -668,6 +616,7 @@ app.layout = html.Div(
                 "backgroundColor": "#091827",
 
                 "borderBottom": "1px solid #18334d"
+
             },
 
             children=[
@@ -679,9 +628,13 @@ app.layout = html.Div(
                         "EarthAI 3D",
 
                         style={
+
                             "fontSize": "23px",
+
                             "fontWeight": "700"
+
                         }
+
                     ),
 
                     html.Div(
@@ -695,7 +648,9 @@ app.layout = html.Div(
                             "letterSpacing": "2.5px",
 
                             "color": MUTED
+
                         }
+
                     )
 
                 ]),
@@ -711,14 +666,16 @@ app.layout = html.Div(
                         "letterSpacing": "1.5px",
 
                         "color": MUTED
+
                     }
+
                 )
+
             ]
+
         ),
 
-        # ----------------------------------------------------
         # MAIN CONTENT
-        # ----------------------------------------------------
 
         html.Div(
 
@@ -727,13 +684,12 @@ app.layout = html.Div(
                 "display": "flex",
 
                 "minHeight": "calc(100vh - 68px)"
+
             },
 
             children=[
 
-                # ------------------------------------------------
-                # LEFT SIDEBAR
-                # ------------------------------------------------
+                # SIDEBAR
 
                 html.Div(
 
@@ -750,6 +706,7 @@ app.layout = html.Div(
                         "padding": "24px 18px",
 
                         "boxSizing": "border-box"
+
                     },
 
                     children=[
@@ -765,7 +722,9 @@ app.layout = html.Div(
                                 "letterSpacing": "2px",
 
                                 "color": MUTED
+
                             }
+
                         ),
 
                         html.Div(
@@ -777,7 +736,9 @@ app.layout = html.Div(
                                 "fontSize": "14px",
 
                                 "marginTop": "14px"
+
                             }
+
                         ),
 
                         html.Div(
@@ -791,7 +752,9 @@ app.layout = html.Div(
                                 "color": MUTED,
 
                                 "marginTop": "7px"
+
                             }
+
                         ),
 
                         html.Hr(
@@ -801,7 +764,9 @@ app.layout = html.Div(
                                 "borderColor": "#18334d",
 
                                 "margin": "22px 0"
+
                             }
+
                         ),
 
                         html.Div(
@@ -815,7 +780,9 @@ app.layout = html.Div(
                                 "letterSpacing": "1.5px",
 
                                 "color": MUTED
+
                             }
+
                         ),
 
                         html.Div(
@@ -827,7 +794,9 @@ app.layout = html.Div(
                                 "fontSize": "14px",
 
                                 "marginTop": "12px"
+
                             }
+
                         ),
 
                         html.Hr(
@@ -837,7 +806,9 @@ app.layout = html.Div(
                                 "borderColor": "#18334d",
 
                                 "margin": "22px 0"
+
                             }
+
                         ),
 
                         html.Div(
@@ -851,7 +822,9 @@ app.layout = html.Div(
                                 "letterSpacing": "1.5px",
 
                                 "color": MUTED
+
                             }
+
                         ),
 
                         html.Div(
@@ -865,14 +838,16 @@ app.layout = html.Div(
                                 "marginTop": "12px",
 
                                 "lineHeight": "1.5"
+
                             }
+
                         )
+
                     ]
+
                 ),
 
-                # ------------------------------------------------
-                # EARTH GLOBE
-                # ------------------------------------------------
+                # GLOBE
 
                 html.Div(
 
@@ -883,6 +858,7 @@ app.layout = html.Div(
                         "minWidth": "0",
 
                         "padding": "0"
+
                     },
 
                     children=[
@@ -898,6 +874,7 @@ app.layout = html.Div(
                                 "height": "calc(100vh - 68px)",
 
                                 "width": "100%"
+
                             },
 
                             config={
@@ -909,7 +886,9 @@ app.layout = html.Div(
                                 "scrollZoom": True,
 
                                 "doubleClick": False
+
                             }
+
                         ),
 
                         dcc.Interval(
@@ -919,17 +898,24 @@ app.layout = html.Div(
                             interval=ROTATION_INTERVAL,
 
                             n_intervals=0
+
                         )
+
                     ]
+
                 )
+
             ]
+
         )
+
     ]
+
 )
 
 
 # ============================================================
-# AUTOMATIC WEST-TO-EAST ROTATION
+# AUTOMATIC EARTH ROTATION
 # ============================================================
 
 @app.callback(
@@ -945,17 +931,20 @@ app.layout = html.Div(
     ),
 
     prevent_initial_call=True
+
 )
 
 def rotate_earth(interval_count):
 
     angle = (
-        interval_count * ROTATION_STEP
+        interval_count
+        * ROTATION_STEP
     ) % (2.0 * np.pi)
 
     horizontal = np.sqrt(
         max(
-            CAMERA_DISTANCE**2 - CAMERA_HEIGHT**2,
+            CAMERA_DISTANCE**2
+            - CAMERA_HEIGHT**2,
             0.01
         )
     )
@@ -969,13 +958,17 @@ def rotate_earth(interval_count):
         "y": -horizontal * np.cos(angle),
 
         "z": CAMERA_HEIGHT
+
     }
 
     patch["layout"]["scene"]["camera"]["up"] = {
 
         "x": 0,
+
         "y": 0,
+
         "z": 1
+
     }
 
     return patch
