@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import xarray as xr
 from PIL import Image
+Image.MAX_IMAGE_PIXELS = None
 
 import plotly.graph_objects as go
 from dash import Dash, dcc, html, Input, Output, Patch
