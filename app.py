@@ -33,7 +33,7 @@ WEATHER_FILE = Path(
 
 
 # ============================================================
-# GLOBE SETTINGS
+# CONFIGURATION
 # ============================================================
 
 EARTH_RADIUS = 1.0
@@ -41,32 +41,30 @@ EARTH_RADIUS = 1.0
 LAT_POINTS = 241
 LON_POINTS = 480
 
-WEATHER_BLEND = 0.48
+WEATHER_BLEND = 0.42
 
 ROTATION_INTERVAL = 30
 ROTATION_STEP = 0.065
 
-CAMERA_DISTANCE = 0.85
-CAMERA_HEIGHT = 0.12
+# IMPORTANT: Camera must be outside the Earth.
+CAMERA_DISTANCE = 2.35
+CAMERA_HEIGHT = 0.35
 
-AXIS_LIMIT = 1.05
+AXIS_LIMIT = 1.12
 
 TEXTURE_WIDTH = 1440
 TEXTURE_HEIGHT = 720
 
 BACKGROUND = "#07111f"
-PANEL = "#10243a"
 TEXT = "#e7edf7"
 MUTED = "#8da9c4"
 
-
-# Trusted local NASA texture
 Image.MAX_IMAGE_PIXELS = None
 ImageFile.LOAD_TRUNCATED_IMAGES = False
 
 
 # ============================================================
-# LOAD NASA TEXTURE — MEMORY OPTIMIZED
+# NASA TEXTURE
 # ============================================================
 
 def load_texture():
@@ -80,7 +78,6 @@ def load_texture():
 
     with Image.open(TEXTURE_FILE) as source:
 
-        # Ask JPEG decoder to use a reduced-resolution draft.
         source.draft(
             "RGB",
             (TEXTURE_WIDTH, TEXTURE_HEIGHT)
@@ -107,7 +104,7 @@ def load_texture():
 
 
 # ============================================================
-# LOAD ERA5 TEMPERATURE
+# ERA5 DATA
 # ============================================================
 
 def load_weather():
@@ -131,20 +128,11 @@ def load_weather():
         for time_name in ("valid_time", "time"):
 
             if time_name in field.dims:
-
                 field = field.isel(
                     {time_name: -1}
                 )
 
         field = field.squeeze(drop=True)
-
-        if (
-            "latitude" not in field.coords
-            or "longitude" not in field.coords
-        ):
-            raise ValueError(
-                "ERA5 requires latitude and longitude coordinates."
-            )
 
         longitude = field.longitude.values
 
@@ -169,16 +157,32 @@ def load_weather():
         if mean_value > 100:
             field = field - 273.15
 
+        # Add cyclic longitude copies so interpolation
+        # also works correctly at the international date line.
+        west = field.assign_coords(
+            longitude=field.longitude - 360
+        )
+
+        east = field.assign_coords(
+            longitude=field.longitude + 360
+        )
+
+        field = xr.concat(
+            [west, field, east],
+            dim="longitude"
+        ).sortby("longitude")
+
         globe_lat = np.linspace(
             -89.5,
             89.5,
             LAT_POINTS
         )
 
+        # Duplicate longitude endpoint closes the globe.
         globe_lon = np.linspace(
-            -179.625,
-            179.625,
-            LON_POINTS
+            -180.0,
+            180.0,
+            LON_POINTS + 1
         )
 
         temperature = field.interp(
@@ -187,16 +191,19 @@ def load_weather():
             method="linear"
         ).values.astype(np.float32)
 
+        # Explicitly close the weather-data seam.
+        temperature[:, -1] = temperature[:, 0]
+
         valid_time = "ERA5 available time"
 
         for time_name in ("valid_time", "time"):
 
             if time_name in ds.coords:
 
-                time_values = ds[time_name].values
-
                 valid_time = str(
-                    np.asarray(time_values).reshape(-1)[-1]
+                    np.asarray(
+                        ds[time_name].values
+                    ).reshape(-1)[-1]
                 )
 
                 break
@@ -206,20 +213,20 @@ def load_weather():
             "ERA5 temperature grid contains no valid values."
         )
 
-    temp_min = float(
+    low = float(
         np.nanpercentile(temperature, 2)
     )
 
-    temp_max = float(
+    high = float(
         np.nanpercentile(temperature, 98)
     )
 
-    if temp_max <= temp_min:
-        temp_max = temp_min + 1.0
+    if high <= low:
+        high = low + 1.0
 
     print(
         f"ERA5 loaded: {valid_time}; "
-        f"{temp_min:.1f} to {temp_max:.1f} °C"
+        f"{low:.1f} to {high:.1f} °C"
     )
 
     return (
@@ -227,27 +234,57 @@ def load_weather():
         globe_lon,
         temperature,
         valid_time,
-        temp_min,
-        temp_max
+        low,
+        high
     )
 
 
 # ============================================================
-# RGB TO HEX
+# TEMPERATURE COLOUR MAP
 # ============================================================
 
-def rgb_hex(rgb):
+def temperature_rgb(values, low, high):
 
-    rgb = rgb.reshape(-1, 3)
+    stops = np.array(
+        [0.0, 0.25, 0.5, 0.75, 1.0],
+        dtype=np.float32
+    )
 
-    return [
-        f"#{r:02x}{g:02x}{b:02x}"
-        for r, g, b in rgb
-    ]
+    palette = np.array(
+        [
+            [35, 75, 150],
+            [95, 175, 215],
+            [235, 240, 240],
+            [250, 150, 105],
+            [160, 20, 45]
+        ],
+        dtype=np.float32
+    )
+
+    normalized = np.clip(
+        (values - low) / (high - low),
+        0.0,
+        1.0
+    )
+
+    output = np.empty(
+        values.shape + (3,),
+        dtype=np.float32
+    )
+
+    for channel in range(3):
+
+        output[..., channel] = np.interp(
+            normalized,
+            stops,
+            palette[:, channel]
+        )
+
+    return output
 
 
 # ============================================================
-# BUILD 3D EARTH
+# BUILD EARTH
 # ============================================================
 
 def build_figure():
@@ -266,30 +303,12 @@ def build_figure():
     print("Building EarthAI 3D globe...")
 
     # --------------------------------------------------------
-    # EARTH GEOMETRY
+    # GEOMETRY
     # --------------------------------------------------------
 
-    # IMPORTANT:
-    # Add one extra longitude column at +180 degrees.
-    # This duplicates the -180 degree boundary and closes
-    # the mesh around the entire globe.
-
-    earth_lat = np.linspace(
-        -89.5,
-        89.5,
-        LAT_POINTS
-    )
-
-    earth_lon = np.linspace(
-        -180.0,
-        180.0,
-        LON_POINTS + 1,
-        endpoint=True
-    )
-
     lon2d, lat2d = np.meshgrid(
-        earth_lon,
-        earth_lat
+        globe_lon,
+        globe_lat
     )
 
     lat_rad = np.radians(lat2d)
@@ -313,36 +332,73 @@ def build_figure():
     )
 
     # --------------------------------------------------------
-    # MAP NASA IMAGE TO EARTH
+    # NASA IMAGE MAPPING
     # --------------------------------------------------------
 
     h, w, _ = texture.shape
 
-    px = (
-        (lon2d + 180.0)
-        / 360.0
-        * (w - 1)
-    ).astype(np.int32)
-
-    py = (
-        (90.0 - lat2d)
-        / 180.0
-        * (h - 1)
-    ).astype(np.int32)
-
-    px = np.clip(px, 0, w - 1)
-    py = np.clip(py, 0, h - 1)
-
-    # Force the final longitude column to match
-    # the first column exactly at the wrap boundary.
-    px[:, -1] = px[:, 0]
-
-    colors = rgb_hex(
-        texture[py, px]
+    px = np.clip(
+        (
+            (lon2d + 180.0)
+            / 360.0
+            * (w - 1)
+        ).astype(np.int32),
+        0,
+        w - 1
     )
 
+    py = np.clip(
+        (
+            (90.0 - lat2d)
+            / 180.0
+            * (h - 1)
+        ).astype(np.int32),
+        0,
+        h - 1
+    )
+
+    nasa_rgb = texture[py, px].astype(
+        np.float32
+    )
+
+    # Explicitly close NASA texture seam.
+    nasa_rgb[:, -1] = nasa_rgb[:, 0]
+
     # --------------------------------------------------------
-    # CREATE CLOSED TRIANGULATED MESH
+    # BLEND ERA5 TEMPERATURE WITH NASA TEXTURE
+    # --------------------------------------------------------
+
+    weather_rgb = temperature_rgb(
+        temperature,
+        temp_min,
+        temp_max
+    )
+
+    valid = np.isfinite(temperature)
+
+    blended = nasa_rgb.copy()
+
+    blended[valid] = (
+        nasa_rgb[valid] * (1.0 - WEATHER_BLEND)
+        +
+        weather_rgb[valid] * WEATHER_BLEND
+    )
+
+    blended = np.clip(
+        blended,
+        0,
+        255
+    ).astype(np.uint8)
+
+    blended[:, -1] = blended[:, 0]
+
+    vertex_colors = [
+        f"#{r:02x}{g:02x}{b:02x}"
+        for r, g, b in blended.reshape(-1, 3)
+    ]
+
+    # --------------------------------------------------------
+    # MESH TRIANGLES
     # --------------------------------------------------------
 
     rows, cols = x.shape
@@ -361,7 +417,28 @@ def build_figure():
     j = np.concatenate((b, d))
     k = np.concatenate((c, c))
 
+    # --------------------------------------------------------
+    # HOVER INFORMATION
+    # --------------------------------------------------------
+
+    customdata = np.stack(
+        [
+            lat2d,
+            lon2d,
+            np.nan_to_num(
+                temperature,
+                nan=-9999.0
+            )
+        ],
+        axis=-1
+    ).reshape(-1, 3)
+
+    # --------------------------------------------------------
+    # SINGLE SPHERE MESH
+    # --------------------------------------------------------
+
     earth = go.Mesh3d(
+
         x=x.ravel(),
         y=y.ravel(),
         z=z.ravel(),
@@ -370,93 +447,34 @@ def build_figure():
         j=j,
         k=k,
 
-        vertexcolor=colors,
+        vertexcolor=vertex_colors,
+
+        customdata=customdata,
 
         flatshading=False,
 
-        name="NASA Earth",
-
-        hoverinfo="skip",
-
-        lighting=dict(
-            ambient=0.88,
-            diffuse=0.65,
-            specular=0.12,
-            roughness=0.85
-        )
-    )
-
-    # --------------------------------------------------------
-    # ERA5 TEMPERATURE OVERLAY
-    # --------------------------------------------------------
-
-    temp_lon2d, temp_lat2d = np.meshgrid(
-        globe_lon,
-        globe_lat
-    )
-
-    tr = EARTH_RADIUS * 1.008
-
-    tlat = np.radians(temp_lat2d)
-    tlon = np.radians(temp_lon2d)
-
-    tx = (
-        tr
-        * np.cos(tlat)
-        * np.cos(tlon)
-    )
-
-    ty = (
-        tr
-        * np.cos(tlat)
-        * np.sin(tlon)
-    )
-
-    tz = (
-        tr
-        * np.sin(tlat)
-    )
-
-    temp_surface = go.Surface(
-
-        x=tx,
-        y=ty,
-        z=tz,
-
-        surfacecolor=temperature,
-
-        colorscale="RdBu_r",
-
-        cmin=temp_min,
-        cmax=temp_max,
-
-        opacity=WEATHER_BLEND,
-
-        showscale=True,
-
-        colorbar=dict(
-            title=dict(
-                text="Temperature (°C)",
-                font=dict(color=TEXT)
-            ),
-            thickness=14,
-            len=0.68,
-            tickfont=dict(color=TEXT),
-            outlinewidth=0
-        ),
-
-        customdata=np.dstack(
-            (temp_lat2d, temp_lon2d)
-        ),
+        name="EarthAI Global Weather",
 
         hovertemplate=(
             "Latitude: %{customdata[0]:.2f}°<br>"
             "Longitude: %{customdata[1]:.2f}°<br>"
-            "Temperature: %{surfacecolor:.2f} °C"
+            "Temperature: %{customdata[2]:.2f} °C"
             "<extra></extra>"
         ),
 
-        name="ERA5 temperature"
+        lighting=dict(
+            ambient=0.92,
+            diffuse=0.55,
+            specular=0.08,
+            roughness=0.9
+        ),
+
+        lightposition=dict(
+            x=100,
+            y=200,
+            z=300
+        )
+
     )
 
     # --------------------------------------------------------
@@ -464,10 +482,7 @@ def build_figure():
     # --------------------------------------------------------
 
     fig = go.Figure(
-        data=[
-            earth,
-            temp_surface
-        ]
+        data=[earth]
     )
 
     fig.update_layout(
@@ -483,7 +498,7 @@ def build_figure():
         margin=dict(
             l=0,
             r=0,
-            t=8,
+            t=0,
             b=0
         ),
 
@@ -521,6 +536,8 @@ def build_figure():
             ),
 
             camera=dict(
+
+                # Camera is now safely outside the Earth.
                 eye=dict(
                     x=0,
                     y=-CAMERA_DISTANCE,
@@ -536,8 +553,11 @@ def build_figure():
                 projection=dict(
                     type="orthographic"
                 )
+
             )
+
         )
+
     )
 
     print("EarthAI 3D globe created successfully.")
@@ -624,58 +644,38 @@ app.layout = html.Div(
                 html.Div([
 
                     html.Div(
-
                         "EarthAI 3D",
-
                         style={
-
                             "fontSize": "23px",
-
                             "fontWeight": "700"
-
                         }
-
                     ),
 
                     html.Div(
-
                         "GLOBAL WEATHER VISUALIZATION",
-
                         style={
-
                             "fontSize": "10px",
-
                             "letterSpacing": "2.5px",
-
                             "color": MUTED
-
                         }
-
                     )
 
                 ]),
 
                 html.Div(
-
                     "ERA5 · 2m AIR TEMPERATURE",
-
                     style={
-
                         "fontSize": "11px",
-
                         "letterSpacing": "1.5px",
-
                         "color": MUTED
-
                     }
-
                 )
 
             ]
 
         ),
 
-        # MAIN CONTENT
+        # MAIN AREA
 
         html.Div(
 
@@ -712,135 +712,78 @@ app.layout = html.Div(
                     children=[
 
                         html.Div(
-
                             "GLOBAL DATA",
-
                             style={
-
                                 "fontSize": "10px",
-
                                 "letterSpacing": "2px",
-
                                 "color": MUTED
-
                             }
-
                         ),
 
                         html.Div(
-
                             "2m Air Temperature",
-
                             style={
-
                                 "fontSize": "14px",
-
                                 "marginTop": "14px"
-
                             }
-
                         ),
 
                         html.Div(
-
                             "ERA5 Reanalysis",
-
                             style={
-
                                 "fontSize": "12px",
-
                                 "color": MUTED,
-
                                 "marginTop": "7px"
-
                             }
-
                         ),
 
                         html.Hr(
-
                             style={
-
                                 "borderColor": "#18334d",
-
                                 "margin": "22px 0"
-
                             }
-
                         ),
 
                         html.Div(
-
                             "TEMPERATURE RANGE",
-
                             style={
-
                                 "fontSize": "10px",
-
                                 "letterSpacing": "1.5px",
-
                                 "color": MUTED
-
                             }
-
                         ),
 
                         html.Div(
-
                             f"{TEMP_MIN:.1f}°C to {TEMP_MAX:.1f}°C",
-
                             style={
-
                                 "fontSize": "14px",
-
                                 "marginTop": "12px"
-
                             }
-
                         ),
 
                         html.Hr(
-
                             style={
-
                                 "borderColor": "#18334d",
-
                                 "margin": "22px 0"
-
                             }
-
                         ),
 
                         html.Div(
-
                             "DATA TIME",
-
                             style={
-
                                 "fontSize": "10px",
-
                                 "letterSpacing": "1.5px",
-
                                 "color": MUTED
-
                             }
-
                         ),
 
                         html.Div(
-
                             VALID_TIME,
-
                             style={
-
                                 "fontSize": "11px",
-
                                 "marginTop": "12px",
-
                                 "lineHeight": "1.5"
-
                             }
-
                         )
 
                     ]
@@ -915,7 +858,7 @@ app.layout = html.Div(
 
 
 # ============================================================
-# AUTOMATIC EARTH ROTATION
+# AUTOMATIC ROTATION
 # ============================================================
 
 @app.callback(
@@ -937,16 +880,12 @@ app.layout = html.Div(
 def rotate_earth(interval_count):
 
     angle = (
-        interval_count
-        * ROTATION_STEP
+        interval_count * ROTATION_STEP
     ) % (2.0 * np.pi)
 
     horizontal = np.sqrt(
-        max(
-            CAMERA_DISTANCE**2
-            - CAMERA_HEIGHT**2,
-            0.01
-        )
+        CAMERA_DISTANCE ** 2
+        - CAMERA_HEIGHT ** 2
     )
 
     patch = Patch()
@@ -975,7 +914,7 @@ def rotate_earth(interval_count):
 
 
 # ============================================================
-# RUN SERVER
+# RUN
 # ============================================================
 
 if __name__ == "__main__":
